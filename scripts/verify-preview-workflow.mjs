@@ -9,11 +9,12 @@ const required = [
   "environment: preview",
   "CLOUDFLARE_API_TOKEN",
   "GITHUB_READ_TOKEN",
-  "npm run cf:deploy:preview",
+  "id: deploy\n        run: npm run cf:deploy:preview",
   "wrangler secret put GITHUB_READ_TOKEN",
   "/api/health",
   "/api/ecosystem/repositories",
   "complete.length !== 12",
+  "always() && steps.deploy.outcome == 'success' && inputs.run_e2e",
   "node scripts/preview-e2e.mjs"
 ];
 
