@@ -78,6 +78,7 @@ jobs:
           esac
 
       - name: Build and deploy isolated Cloudflare Preview
+        id: deploy
         run: npm run cf:deploy:preview
 
       - name: Install read-only GitHub API token as Worker secret
@@ -129,7 +130,7 @@ jobs:
           NODE
 
       - name: Run disposable Preview end-to-end tests
-        if: ${{ inputs.run_e2e }}
+        if: ${{ always() && steps.deploy.outcome == 'success' && inputs.run_e2e }}
         shell: bash
         run: |
           set -euo pipefail
