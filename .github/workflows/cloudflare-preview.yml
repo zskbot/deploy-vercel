@@ -1,0 +1,140 @@
+name: OPECLAX Cloudflare Preview
+
+on:
+  workflow_call:
+    inputs:
+      preview_url:
+        description: "Exact workers.dev URL for the isolated OPECLAX Preview Worker"
+        required: true
+        type: string
+      run_e2e:
+        description: "Run disposable account, session and API-key E2E checks after smoke tests"
+        required: false
+        default: true
+        type: boolean
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        description: "Cloudflare API token scoped to the OPECLAX Preview Worker and D1 resources"
+        required: true
+      GITHUB_READ_TOKEN:
+        description: "Fine-grained GitHub token with read-only Metadata, Contents and Actions access to the 12 registered repositories"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opeclax-cloudflare-preview-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-preview:
+    name: Build, deploy and verify OPECLAX Preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: preview
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      GITHUB_READ_TOKEN: ${{ secrets.GITHUB_READ_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: f9b95733a2be8ca3c74ae17151cd4e30
+      PREVIEW_URL: ${{ inputs.preview_url }}
+      DATABASE_URL: "file:./ci.sqlite"
+      AUTH_SECRET: "ci-build-only-auth-secret-not-used-at-runtime-0000000000000000"
+      API_KEY_PEPPER: "ci-build-only-api-key-pepper-not-used-at-runtime-0000000000000000"
+      APP_ORIGIN: ${{ inputs.preview_url }}
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Checkout calling OPECLAX repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22.12.0"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Prisma and D1 schema
+        run: npm run db:validate
+
+      - name: Lint, typecheck and unit tests
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+
+      - name: Guard required Preview credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::CLOUDFLARE_API_TOKEN is required"; exit 1; }
+          test -n "$GITHUB_READ_TOKEN" || { echo "::error::GITHUB_READ_TOKEN is required"; exit 1; }
+          case "$PREVIEW_URL" in
+            https://*.workers.dev) ;;
+            *) echo "::error::Preview URL must be an HTTPS workers.dev address"; exit 1 ;;
+          esac
+
+      - name: Build and deploy isolated Cloudflare Preview
+        id: deploy
+        run: npm run cf:deploy:preview
+
+      - name: Install read-only GitHub API token as Worker secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$GITHUB_READ_TOKEN" | npx wrangler secret put GITHUB_READ_TOKEN --config wrangler.pr1-preview.jsonc
+
+      - name: Verify OPECLAX Preview routes and live repository metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in / /ecosystem /api/health /api/ecosystem/repositories; do
+            status="$(curl --silent --show-error --output "/tmp/opeclax-response.json" --write-out '%{http_code}' "$PREVIEW_URL$path")"
+            echo "GET $path -> HTTP $status"
+            test "$status" = "200"
+            if [ "$path" = "/api/health" ]; then
+              cp /tmp/opeclax-response.json /tmp/opeclax-health.json
+            fi
+            if [ "$path" = "/api/ecosystem/repositories" ]; then
+              cp /tmp/opeclax-response.json /tmp/opeclax-registry.json
+            fi
+          done
+
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          const health = JSON.parse(fs.readFileSync("/tmp/opeclax-health.json", "utf8"));
+          if (health.status !== "operational" ||
+              health.checks?.database !== "ok" ||
+              health.checks?.authConfigured !== true ||
+              health.checks?.apiKeyPepperConfigured !== true) {
+            throw new Error("Preview health readiness check failed");
+          }
+
+          const registry = JSON.parse(fs.readFileSync("/tmp/opeclax-registry.json", "utf8"));
+          const rows = registry.repositories ?? [];
+          const complete = rows.filter((row) =>
+            !row.error && row.defaultBranch && row.updatedAt && row.commit?.sha
+          );
+          console.log(JSON.stringify({
+            authentication: registry.authentication,
+            total: rows.length,
+            complete: complete.length,
+            failed: rows.length - complete.length
+          }, null, 2));
+          if (registry.access !== "read-only" || rows.length !== 12 || complete.length !== 12) {
+            throw new Error("GitHub live metadata must be complete for all 12 registered repositories");
+          }
+          NODE
+
+      - name: Run disposable Preview end-to-end tests
+        if: ${{ always() && steps.deploy.outcome == 'success' && inputs.run_e2e }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PREVIEW_BASE_URL="$PREVIEW_URL"
+          export PREVIEW_E2E_EMAIL="preview-e2e-${{ github.run_id }}-${{ github.run_attempt }}@opeclax.invalid"
+          export PREVIEW_E2E_PASSWORD="$(openssl rand -hex 24)"
+          node scripts/preview-e2e.mjs
